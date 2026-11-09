@@ -4,7 +4,7 @@ name: Keep Supabase Alive
 # 也可以在 Actions 页面手动触发（workflow_dispatch）。
 on:
   schedule:
-    - cron: '0 3 */3 * *'   # UTC 每 3 天的 03:00 运行一次
+    - cron: '0 3 * * *'   # UTC 每天 03:00 运行一次（给足 7 天暂停窗口的安全余量）
   workflow_dispatch:
 
 jobs:
