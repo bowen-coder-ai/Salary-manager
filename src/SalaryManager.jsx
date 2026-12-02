@@ -101,6 +101,9 @@ const SalaryManager = () => {
     const [activeTab, setActiveTab] = useState('dashboard');
     const [loading, setLoading] = useState(true);
     const [isOffline, setIsOffline] = useState(!supabase);
+    // True when a cloud DB IS configured but currently unreachable. In this state
+    // we must NOT fall back to local-only writes (that silently loses records).
+    const [connectionError, setConnectionError] = useState(false);
 
     // Data State
     const [employees, setEmployees] = useState([]);
@@ -118,7 +121,7 @@ const SalaryManager = () => {
     const fetchData = async () => {
         setLoading(true);
         if (!supabase) {
-            // Fallback to LocalStorage if no Supabase config
+            // Fallback to LocalStorage ONLY when no Supabase config exists (local dev).
             const localEmps = JSON.parse(localStorage.getItem('sm_employees') || '[]');
             const localRecs = JSON.parse(localStorage.getItem('sm_records') || '[]');
             const localSets = JSON.parse(localStorage.getItem('sm_settings') || JSON.stringify(settings));
@@ -127,44 +130,70 @@ const SalaryManager = () => {
             setRecords(localRecs);
             setSettings(localSets);
             setIsOffline(true);
+            setConnectionError(false);
             setLoading(false);
             return;
         }
 
-        try {
-            const { data: emps, error: empError } = await supabase.from('employees').select('*');
-            if (empError) throw empError;
+        // A cloud DB is configured. Retry a few times so a transient network blip
+        // does not get mistaken for a real failure.
+        let lastError = null;
+        for (let attempt = 1; attempt <= 3; attempt++) {
+            try {
+                const { data: emps, error: empError } = await supabase.from('employees').select('*');
+                if (empError) throw empError;
 
-            const { data: recs, error: recError } = await supabase.from('work_records').select('*');
-            if (recError) throw recError;
+                // PostgREST caps each response at ~1000 rows, so paginate to fetch
+                // ALL work_records. Without this, records beyond 1000 silently vanish
+                // from the app even though they exist in the database.
+                const PAGE_SIZE = 1000;
+                let recs = [];
+                for (let from = 0; ; from += PAGE_SIZE) {
+                    const { data: page, error: recError } = await supabase
+                        .from('work_records')
+                        .select('*')
+                        .order('created_at', { ascending: true })
+                        .range(from, from + PAGE_SIZE - 1);
+                    if (recError) throw recError;
+                    recs = recs.concat(page || []);
+                    if (!page || page.length < PAGE_SIZE) break;
+                }
 
-            // Map DB snake_case to App camelCase
-            const mappedEmps = (emps || []).map(e => ({
-                ...e,
-                hourlyRate: e.hourly_rate ?? e.hourlyRate // Map to frontend expected key
-            }));
+                // Map DB snake_case to App camelCase
+                const mappedEmps = (emps || []).map(e => ({
+                    ...e,
+                    hourlyRate: e.hourly_rate ?? e.hourlyRate // Map to frontend expected key
+                }));
 
-            const mappedRecs = (recs || []).map(r => ({
-                ...r,
-                employeeId: r.employee_id,
-                salary: r.daily_salary,
-                paidAt: r.paid_at
-            }));
+                const mappedRecs = (recs || []).map(r => ({
+                    ...r,
+                    employeeId: r.employee_id,
+                    salary: r.daily_salary,
+                    paidAt: r.paid_at
+                }));
 
-            const localSets = JSON.parse(localStorage.getItem('sm_settings') || JSON.stringify(settings));
-            setSettings(localSets);
+                const localSets = JSON.parse(localStorage.getItem('sm_settings') || JSON.stringify(settings));
+                setSettings(localSets);
 
-            setEmployees(mappedEmps);
-            setRecords(mappedRecs);
-            setIsOffline(false);
-        } catch (error) {
-            console.error("Error fetching data:", error);
-            // Show the specific error to help debugging
-            alert(`Connection Error: ${error.message || JSON.stringify(error)}`);
-            setIsOffline(true);
-        } finally {
-            setLoading(false);
+                setEmployees(mappedEmps);
+                setRecords(mappedRecs);
+                setIsOffline(false);
+                setConnectionError(false);
+                setLoading(false);
+                return;
+            } catch (error) {
+                lastError = error;
+                if (attempt < 3) {
+                    await new Promise(res => setTimeout(res, 1000 * attempt));
+                }
+            }
         }
+
+        // Still failing after retries. IMPORTANT: do NOT switch to local-only writes,
+        // which silently drop records. Surface a blocking error and keep saves disabled.
+        console.error("Error fetching data:", lastError);
+        setConnectionError(true);
+        setLoading(false);
     };
 
     // --- Restored Utilities ---
@@ -731,6 +760,7 @@ const SalaryManager = () => {
 
         const handleSubmit = (e) => {
             e.preventDefault();
+            if (connectionError) return alert('未连接数据库,暂时无法保存。请先点顶部「重新加载」恢复连接后再录入,以免记录丢失。');
             if (!employeeId) return alert('Please select an employee');
             if (!hours && !strings) return alert('Please enter hours or strings');
 
@@ -836,7 +866,7 @@ const SalaryManager = () => {
                             <p className="text-sm text-slate-500">Estimated Salary</p>
                             <p className="text-2xl font-bold text-indigo-600">${salaryPreview.toFixed(2)}</p>
                         </div>
-                        <Button type="submit" className="px-8" disabled={salaryPreview <= 0}>
+                        <Button type="submit" className="px-8" disabled={salaryPreview <= 0 || connectionError}>
                             <Save size={18} /> Save Record
                         </Button>
                     </div>
@@ -1158,6 +1188,20 @@ const SalaryManager = () => {
 
                 {/* Mobile Tab Select could go here if needed, but we'll stick to a simple pill nav */}
             </header>
+
+            {connectionError && (
+                <div className="mb-6 rounded-xl border border-red-200 bg-red-50 p-4 flex items-start gap-3">
+                    <CloudOff className="text-red-500 shrink-0 mt-0.5" size={22} />
+                    <div className="flex-1">
+                        <p className="font-bold text-red-700">⚠️ 未连接数据库</p>
+                        <p className="text-sm text-red-600 mt-1">
+                            当前无法连接云端数据库,<strong>新录入的记录不会被保存</strong>。请检查网络后点「重新加载」,
+                            在恢复连接前请勿继续录入,以免数据丢失。
+                        </p>
+                    </div>
+                    <Button variant="danger" onClick={fetchData} className="shrink-0">重新加载</Button>
+                </div>
+            )}
 
             <nav className="flex overflow-x-auto gap-2 mb-8 p-1 bg-slate-100 rounded-xl">
                 {tabs.map(tab => (
